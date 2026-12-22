@@ -61,6 +61,7 @@ src/*.dll
 # Rendered reports (render the .qmd files to recreate them)
 *.html
 *_files/
+*.rmarkdown
 
 # Scratch and exploratory scripts not needed to reproduce the analysis
 R/plot-stockholm-sectors.R
