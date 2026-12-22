@@ -1,0 +1,5 @@
+Assumptions,Formula,AIC,dAIC
+Month-specific spatiotemporal anomalies correlated among years (AR1); all parameters month-specific,"Separate January and September models, spatiotemporal = ""ar1""",173723.61915544386,0
+"Spatiotemporal anomalies shared between months, correlated among years (AR1)","Joint model, time = year, spatiotemporal = ""ar1""",174175.66969780863,452.0505423647701
+Month-specific spatiotemporal anomalies independent among years; all parameters month-specific,"Separate January and September models, spatiotemporal = ""iid""",175363.73618818066,1640.1170327368018
+"Spatiotemporal anomalies shared between months, independent among years","Joint model, time = year, spatiotemporal = ""iid""",175744.35114518018,2020.7319897363195
