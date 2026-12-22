@@ -53,3 +53,29 @@ rsconnect/
 src/*.o
 src/*.so
 src/*.dll
+
+# macOS and Claude Code
+.DS_Store
+.claude/
+
+# Rendered reports (render the .qmd files to recreate them)
+*.html
+*_files/
+
+# Scratch and exploratory scripts not needed to reproduce the analysis
+R/plot-stockholm-sectors.R
+R/test-mixture.R
+R/test-temperature-02-explore.R
+figures/supp/stockholm_sectors.pdf
+
+# Files above GitHub's 100 MB limit (recreated by the scripts or downloaded from SMHI)
+output/*.rds
+
+# Manuscript (edited in Overleaf)
+text/
+
+# Raw data (counts from the Swedish Bird Survey and temperature from SMHI), not shared here
+data/raw/
+
+# Large output recreated by 03-make-index.qmd
+output/pred_sectors.csv
