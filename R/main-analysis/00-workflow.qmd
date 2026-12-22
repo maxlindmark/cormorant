@@ -1,0 +1,79 @@
+---
+title: "Workflow of the cormorant analyses"
+author: "Max Lindmark"
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+format:
+  html:
+    page-layout: full
+    embed-resources: true
+knitr:
+  opts_chunk:
+    fig.align: center
+    out-width: 80%
+editor: source
+execute:
+  echo: true
+  eval: true
+  cache: false
+---
+
+## Intro
+
+Flowchart of the analyses
+
+```{r}
+#| message: false
+library(DiagrammeR)
+
+home <- here::here()
+
+# mako without its darkest colour, mixed with white (40% colour); black text
+lighten <- function(x, a = 0.4) {
+  rgb(t(255 - a * (255 - col2rgb(x))), maxColorValue = 255)
+}
+cols <- setNames(
+  lighten(viridisLite::mako(6)[2:6]),
+  c("COL_DATA", "COL_MODEL", "COL_COMB", "COL_PRED", "COL_OUT")
+)
+```
+
+## Workflow
+
+```{r}
+workflow <- "
+digraph workflow {
+  graph [rankdir = TB, fontname = Helvetica, nodesep = 0.4, ranksep = 0.4]
+  node  [shape = box, style = 'rounded,filled', fontname = Helvetica, fontsize = 16, fillcolor = 'COL_MODEL', fontcolor = black]
+  edge  [color = grey40]
+
+  counts [label = 'Cormorant counts\\n1966-2025', fillcolor = 'COL_DATA']
+  temp   [label = 'Air temperature\\n1966-2025', fillcolor = 'COL_DATA']
+  sdm    [label = 'Spatiotemporal delta-truncated-negative-binomial\\n models for January and September']
+  aic    [label = 'Model selection\\n(AIC)', fillcolor = 'COL_COMB']
+  pars   [label = 'Evaluate survey method effects,\\nspatial and temporal\\npatterns', fillcolor = 'COL_OUT']
+  maps   [label = 'Distribution maps', fillcolor = 'COL_OUT']
+  index  [label = 'Indices of abundance:\\nnational and by region', fillcolor = 'COL_PRED']
+  gomp   [label = 'Gompertz models\\nby region']
+  dd     [label = 'Density dependence and\\ncarrying capacity', fillcolor = 'COL_OUT']
+
+  {rank = same; sdm; aic}
+  {rank = same; pars; maps; index}
+
+  counts -> sdm
+  sdm -> aic [dir = both, style = dashed]
+  sdm -> pars
+  sdm -> maps
+  sdm -> index -> gomp -> dd
+  temp -> gomp
+}
+"
+
+for (k in names(cols)) workflow <- gsub(k, cols[[k]], workflow, fixed = TRUE)
+
+grViz(workflow) |>
+  DiagrammeRsvg::export_svg() |>
+  charToRaw() |>
+  rsvg::rsvg_png(paste0(home, "/figures/workflow.png"), width = 2400)
+
+grViz(workflow)
+```

@@ -1,0 +1,332 @@
+---
+title: "Plot data, predictions, random effects and uncertainty"
+author: "Max Lindmark"
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+format:
+  html:
+    page-layout: full
+    embed-resources: true
+knitr:
+  opts_chunk:
+    fig.align: center
+editor: source
+execute:
+  echo: true
+  eval: true
+  cache: false
+---
+
+## Intro
+Key figures of the data and the spatiotemporal models (`02-fit-models.qmd`):
+
+* Sectors counted, by month and decade, and per year
+* Predicted counts per sector for selected years
+* Spatial and spatiotemporal random effects
+* Uncertainty (CV) of the predicted counts
+* Parameter estimates
+
+## Load packages
+
+```{r lib}
+#| message: false
+#| warning: false
+
+library(tidyverse)
+library(tidylog)
+library(sdmTMB)
+library(sf)
+library(patchwork)
+
+library(ggsidekick)
+theme_set(theme_sleek()) # devtools::install_github("seananderson/ggsidekick") # not on CRAN
+
+# Set path
+home <- here::here()
+
+# Map theme
+source(paste0(home, "/R/functions/map-plot.R"))
+```
+
+## Read data, models and predictions
+
+```{r read}
+#| message: false
+
+d <- read_csv(paste0(home, "/data/clean/counts.csv"))
+pred <- read_csv(paste0(home, "/output/pred_sectors.csv"))
+
+m_jan <- readRDS(paste0(home, "/output/m_jan_ar1.rds"))
+m_sep <- readRDS(paste0(home, "/output/m_sep_ar1.rds"))
+
+sectors <- read_csv(paste0(home, "/data/clean/sectors.csv")) |>
+  mutate(log_area = log(area))
+
+sector_poly <- st_read(paste0(home, "/data/shapefiles/sektorer_kust_inland/sektorer_kust_inland.shp"), quiet = TRUE) |>
+  select(site)
+
+sweden <- rnaturalearth::ne_states(country = "Sweden", returnclass = "sf") |>
+  st_transform(3006)
+
+# Crop the maps just north of the northernmost sector, the north of Sweden has no sectors
+ylim <- c(st_bbox(sweden)[["ymin"]], st_bbox(filter(sector_poly, site %in% pred$site))[["ymax"]] + 20000)
+
+# Years shown in the maps
+years <- c(1975, 1985, 1995, 2005, 2015, 2025)
+```
+
+## Data
+
+Panel A shows how many years each sector was counted, by decade, and panel B the number of sectors counted each year.
+
+```{r plot data map}
+#| fig-height: 12
+
+# Number of years each sector was counted, by decade
+n_years <- d |>
+  mutate(decade = paste0(floor(year / 10) * 10, "s")) |>
+  summarise(n_years = n_distinct(year), .by = c(site, month, decade))
+
+p_map <- ggplot() +
+  geom_sf(data = sweden, fill = "white", color = "grey60", linewidth = 0.15) +
+  # Outline in the same colour as the fill so that small sectors show up
+  geom_sf(data = sector_poly |> inner_join(n_years, by = "site") |> arrange(n_years),
+          aes(fill = n_years, color = after_scale(fill)), linewidth = 0.1) +
+  scale_fill_viridis_c(name = "Years counted", breaks = c(1, 4, 7, 10)) +
+  facet_grid(month ~ decade) +
+  labs(x = "Longitude", y = "Latitude") +
+  coord_sf(ylim = ylim) +
+  theme_facet_map() +
+  # Legend in the top left corner (over Norway), where there are no sectors
+  theme(legend.position.inside = c(0.01, 0.99), legend.justification = c(0, 1), legend.key.width = unit(0.4, "cm")) +
+  guides(fill = guide_colorbar(position = "inside", title.position = "top", title.hjust = 0.5))
+
+# Number of sectors counted each year, by survey method (one method per sector, year and month, see 01-clean-data.qmd). X is unknown method
+p_n <- d |>
+  mutate(method = factor(method, levels = c("L", "B", "F", "X"), labels = c("Land", "Boat", "Aerial", "Unknown"))) |>
+  summarise(n_sectors = n_distinct(site), .by = c(year, month, method)) |>
+  ggplot(aes(year, n_sectors, fill = method)) +
+  geom_col() +
+  scale_fill_brewer(palette = "Set2", name = "Method") +
+  facet_wrap(~month) +
+  labs(x = "Year", y = "Sectors counted") +
+  # Legend in the top right corner (above the September bars), where there are no bars
+  theme(legend.position = "inside", legend.position.inside = c(0.99, 0.97), legend.justification = c(1, 1), legend.direction = "horizontal", legend.title.position = "top", legend.key.size = unit(0.3, "cm"), legend.background = element_blank())
+
+p_map / p_n + plot_layout(heights = c(3, 1)) + plot_annotation(tag_levels = "a")
+
+ggsave(paste0(home, "/figures/data_map.pdf"), width = 18, height = 16, units = "cm")
+```
+
+## Predicted counts
+
+```{r plot predictions}
+#| fig-height: 9
+#| fig-width: 12
+
+ggplot() +
+  geom_sf(data = sweden, fill = "white", color = "grey60", linewidth = 0.15) +
+  geom_sf(data = sector_poly |> inner_join(filter(pred, year %in% years), by = "site") |> arrange(est),
+          aes(fill = est, color = after_scale(fill)), linewidth = 0.1) +
+  # Very small predictions are shown as the lowest colour
+  scale_fill_viridis_c(trans = "log10", limits = c(0.01, NA), oob = scales::squish,
+                       labels = scales::label_number(drop0trailing = TRUE), name = "Predicted count") +
+  facet_grid(month ~ year) +
+  labs(x = "Longitude", y = "Latitude") +
+  coord_sf(ylim = ylim) +
+  theme_facet_map() +
+  # Legend in the top left corner (over Norway), where there are no sectors
+  theme(legend.position.inside = c(0.01, 0.99), legend.justification = c(0, 1), legend.key.width = unit(0.4, "cm")) +
+  guides(fill = guide_colorbar(position = "inside", title.position = "top", title.hjust = 0.5))
+
+ggsave(paste0(home, "/figures/map_predictions.pdf"), width = 18, height = 12, units = "cm")
+```
+
+## Random effects
+We predict to the sector centroids in the selected years to get the random effects (on the link scale) of the binomial (presence) and positive (truncated NB2) components.
+
+```{r predict random effects}
+# Same prediction domain as the index (03-make-index.qmd)
+nd_jan <- sectors |>
+  filter(site %in% pred$site[pred$month == "January"]) |>
+  crossing(year = years) |>
+  mutate(method = factor("L", levels = levels(m_jan$data$method)))
+
+nd_sep <- sectors |>
+  filter(site %in% pred$site[pred$month == "September"]) |>
+  crossing(year = years) |>
+  mutate(method = factor("L", levels = levels(m_sep$data$method)))
+
+re <- bind_rows(
+  predict(m_jan, newdata = nd_jan) |> mutate(month = "January"),
+  predict(m_sep, newdata = nd_sep) |> mutate(month = "September")
+)
+```
+
+Only the January model has a spatial field. In September it was estimated to be zero, because the spatiotemporal field is very persistent (AR1 $\rho \approx 0.99$) and absorbs it. To show the persistent spatial pattern in September, we instead plot the mean of the spatiotemporal field across all years.
+
+```{r predict september all years}
+nd_sep_all <- sectors |>
+  filter(site %in% pred$site[pred$month == "September"]) |>
+  crossing(year = sort(unique(m_sep$data$year))) |>
+  mutate(method = factor("L", levels = levels(m_sep$data$method)))
+
+eps_sep_mean <- predict(m_sep, newdata = nd_sep_all) |>
+  summarise(Presence = mean(epsilon_st1), `Positive counts` = mean(epsilon_st2), .by = site)
+```
+
+```{r plot spatial field}
+#| fig-height: 7
+#| fig-width: 12
+
+# The spatial field does not change over time, so we take one year
+omega_jan <- re |>
+  filter(month == "January", year == max(years)) |>
+  select(site, Presence = omega_s1, `Positive counts` = omega_s2) |>
+  pivot_longer(-site, names_to = "component", values_to = "value")
+
+p1 <- sector_poly |>
+  inner_join(omega_jan, by = "site") |>
+  ggplot() +
+  geom_sf(data = sweden, fill = "white", color = "grey60", linewidth = 0.15) +
+  geom_sf(aes(fill = value, color = after_scale(fill)), linewidth = 0.1) +
+  scale_fill_gradient2(name = expression(omega[s])) +
+  facet_wrap(~component) +
+  labs(x = "Longitude", y = "Latitude", title = "January: spatial field") +
+  coord_sf(ylim = ylim) +
+  # Fewer longitude breaks, so that the labels don't overlap
+  scale_x_continuous(breaks = c(12, 16, 20)) +
+  theme_facet_map() +
+  # Legend in the top left corner (over Norway), where there are no sectors. Few facets, so no need to rotate the x-axis text
+  theme(axis.text.x = element_text(angle = 0), legend.position.inside = c(0.01, 0.99), legend.justification = c(0, 1), legend.key.width = unit(0.4, "cm")) +
+  guides(fill = guide_colorbar(position = "inside", title.position = "top", title.hjust = 0.5))
+
+p2 <- sector_poly |>
+  inner_join(pivot_longer(eps_sep_mean, -site, names_to = "component", values_to = "value"), by = "site") |>
+  ggplot() +
+  geom_sf(data = sweden, fill = "white", color = "grey60", linewidth = 0.15) +
+  geom_sf(aes(fill = value, color = after_scale(fill)), linewidth = 0.1) +
+  scale_fill_gradient2(name = expression(bar(epsilon)[s])) +
+  facet_wrap(~component) +
+  labs(x = "Longitude", y = "Latitude", title = "September: mean spatiotemporal field") +
+  coord_sf(ylim = ylim) +
+  # Fewer longitude breaks, so that the labels don't overlap
+  scale_x_continuous(breaks = c(12, 16, 20)) +
+  theme_facet_map() +
+  # Legend in the top left corner (over Norway), where there are no sectors. Few facets, so no need to rotate the x-axis text
+  theme(axis.text.x = element_text(angle = 0), legend.position.inside = c(0.01, 0.99), legend.justification = c(0, 1), legend.key.width = unit(0.4, "cm")) +
+  guides(fill = guide_colorbar(position = "inside", title.position = "top", title.hjust = 0.5))
+
+p1 + p2 + plot_layout(axes = "collect")
+
+ggsave(paste0(home, "/figures/supp/map_spatial_field.pdf"), width = 18, height = 10, units = "cm")
+```
+
+```{r plot spatiotemporal fields}
+#| fig-height: 9
+#| fig-width: 12
+
+eps <- re |>
+  select(site, year, month, Presence = epsilon_st1, `Positive counts` = epsilon_st2) |>
+  pivot_longer(c(Presence, `Positive counts`), names_to = "component", values_to = "epsilon")
+
+for (mo in c("January", "September")) {
+  p <- sector_poly |>
+    inner_join(filter(eps, month == mo), by = "site") |>
+    ggplot() +
+    geom_sf(data = sweden, fill = "white", color = "grey60", linewidth = 0.15) +
+    geom_sf(aes(fill = epsilon, color = after_scale(fill)), linewidth = 0.1) +
+    scale_fill_gradient2(name = expression(epsilon[s * "," * t])) +
+    facet_grid(component ~ year) +
+    labs(title = mo, x = "Longitude", y = "Latitude") +
+    coord_sf(ylim = ylim) +
+    theme_facet_map() +
+    # Legend in the top left corner (over Norway), where there are no sectors
+    theme(legend.position.inside = c(0.01, 0.99), legend.justification = c(0, 1), legend.key.width = unit(0.4, "cm")) +
+    guides(fill = guide_colorbar(position = "inside", title.position = "top", title.hjust = 0.5))
+
+  print(p)
+
+  ggsave(paste0(home, "/figures/supp/map_spatiotemporal_", tolower(mo), ".pdf"), p, width = 18, height = 15, units = "cm")
+}
+```
+
+## Uncertainty
+The coefficient of variation (CV) of the predicted count in each sector, from 100 draws from the joint precision matrix.
+
+```{r simulate cv}
+set.seed(99)
+
+# One month at a time, and the draws are removed after use, since 100 draws on all sectors and years need about 10 GB
+cv_month <- function(m, nd, month) {
+  s <- predict(m, newdata = nd, nsim = 100, type = "response")
+  out <- nd |> select(site, year) |> mutate(cv = apply(s, 1, sd) / rowMeans(s), month = month)
+  rm(s)
+  gc()
+  out
+}
+
+cv <- bind_rows(
+  cv_month(m_jan, nd_jan, "January"),
+  cv_month(m_sep, nd_sep, "September")
+)
+```
+
+```{r plot cv}
+#| fig-height: 9
+#| fig-width: 12
+
+ggplot() +
+  geom_sf(data = sweden, fill = "white", color = "grey60", linewidth = 0.15) +
+  geom_sf(data = sector_poly |> inner_join(cv, by = "site") |> arrange(cv),
+          aes(fill = cv, color = after_scale(fill)), linewidth = 0.1) +
+  scale_fill_viridis_c(option = "magma", direction = -1, name = "CV") +
+  facet_grid(month ~ year) +
+  labs(x = "Longitude", y = "Latitude") +
+  coord_sf(ylim = ylim) +
+  theme_facet_map() +
+  # Legend in the top left corner (over Norway), where there are no sectors
+  theme(legend.position.inside = c(0.01, 0.99), legend.justification = c(0, 1), legend.key.width = unit(0.4, "cm")) +
+  guides(fill = guide_colorbar(position = "inside", title.position = "top", title.hjust = 0.5))
+
+ggsave(paste0(home, "/figures/supp/map_cv.pdf"), width = 18, height = 14.5, units = "cm")
+```
+
+## Parameter estimates
+
+```{r parameters}
+pars <- bind_rows(
+  tidy(m_jan, "fixed", model = 1) |> mutate(month = "January", component = "Presence"),
+  tidy(m_jan, "fixed", model = 2) |> mutate(month = "January", component = "Positive counts"),
+  tidy(m_jan, "ran_pars", model = 1) |> mutate(month = "January", component = "Presence"),
+  tidy(m_jan, "ran_pars", model = 2) |> mutate(month = "January", component = "Positive counts"),
+  tidy(m_sep, "fixed", model = 1) |> mutate(month = "September", component = "Presence"),
+  tidy(m_sep, "fixed", model = 2) |> mutate(month = "September", component = "Positive counts"),
+  tidy(m_sep, "ran_pars", model = 1) |> mutate(month = "September", component = "Presence"),
+  tidy(m_sep, "ran_pars", model = 2) |> mutate(month = "September", component = "Positive counts")
+) |>
+  select(month, component, term, estimate, std.error, conf.low, conf.high)
+
+pars |>
+  knitr::kable(digits = 3)
+
+write_csv(pars, paste0(home, "/output/parameters.csv"))
+```
+
+```{r plot parameters}
+#| fig-height: 7
+#| fig-width: 9
+
+# Caterpillar plot of all parameters, with 95% CI. Each parameter has its own x-axis
+pars |>
+  mutate(term = fct_inorder(term)) |>
+  ggplot(aes(estimate, component, color = month)) +
+  geom_pointrange(aes(xmin = conf.low, xmax = conf.high), position = position_dodge(width = 0.5), size = 0.3) +
+  facet_wrap(~term, scales = "free_x", ncol = 4) +
+  # Fewer breaks, so that the labels don't overlap in the narrow panels
+  scale_x_continuous(breaks = scales::breaks_pretty(n = 3)) +
+  scale_color_brewer(palette = "Dark2") +
+  labs(x = "Estimate", y = "", color = "") +
+  theme(legend.position = "bottom")
+
+ggsave(paste0(home, "/figures/supp/parameters.pdf"), width = 14, height = 12, units = "cm")
+```

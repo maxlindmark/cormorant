@@ -1,0 +1,187 @@
+---
+title: "Predict and calculate indices of abundance"
+author: "Max Lindmark"
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+format:
+  html:
+    page-layout: full
+    embed-resources: true
+knitr:
+  opts_chunk:
+    fig.align: center
+editor: source
+execute:
+  echo: true
+  eval: true
+  cache: false
+---
+
+## Intro
+Predict counts (at land count level) from the January and September models in `02-fit-models.qmd`, and calculate national and regional indices with `get_index_sims()`. We predict to all sectors except those more than 2 times the spatial range from a sector counted in that month (mainly in the far north). Regions are counties, except Northern Sweden (Norrbotten, Västerbotten, Jämtland, Västernorrland) and Inland counties (Dalarna, Jönköping, Kronoberg, Värmland, Västmanland, Örebro), which are merged.
+
+## Load packages
+
+```{r lib}
+#| message: false
+#| warning: false
+
+library(tidyverse)
+library(tidylog)
+library(sdmTMB)
+library(tictoc)
+library(sf)
+
+library(ggsidekick)
+theme_set(theme_sleek()) # devtools::install_github("seananderson/ggsidekick") # not on CRAN
+
+# Set path
+home <- here::here()
+```
+
+## Read models and make prediction grid
+
+```{r read}
+#| message: false
+
+m_jan <- readRDS(paste0(home, "/output/m_jan_ar1.rds"))
+m_sep <- readRDS(paste0(home, "/output/m_sep_ar1.rds"))
+
+sectors <- read_csv(paste0(home, "/data/clean/sectors.csv")) |>
+  mutate(
+    log_area = log(area),
+    region = ifelse(county %in% c("Dalarnas län", "Jönköpings län", "Kronobergs län",
+                                  "Värmlands län", "Västmanlands län", "Örebro län"),
+                    "Inland counties", region)
+  )
+
+# Distance (km) from each sector to the nearest sector counted in that month
+sectors_sf <- st_as_sf(sectors, coords = c("X", "Y"), remove = FALSE)
+counted_jan <- sectors_sf |> filter(site %in% unique(m_jan$data$site))
+counted_sep <- sectors_sf |> filter(site %in% unique(m_sep$data$site))
+
+sectors <- sectors |>
+  mutate(
+    dist_jan = as.numeric(st_distance(sectors_sf, counted_jan[st_nearest_feature(sectors_sf, counted_jan), ], by_element = TRUE)),
+    dist_sep = as.numeric(st_distance(sectors_sf, counted_sep[st_nearest_feature(sectors_sf, counted_sep), ], by_element = TRUE))
+  )
+
+# Smallest spatial range of the two components of each model
+range_jan <- bind_rows(tidy(m_jan, "ran_pars", model = 1), tidy(m_jan, "ran_pars", model = 2)) |>
+  filter(term == "range") |>
+  pull(estimate) |>
+  min()
+
+range_sep <- bind_rows(tidy(m_sep, "ran_pars", model = 1), tidy(m_sep, "ran_pars", model = 2)) |>
+  filter(term == "range") |>
+  pull(estimate) |>
+  min()
+
+# Number of sectors in the prediction domain, and the excluded sectors by region
+tibble(
+  month = c("January", "September"),
+  range = c(range_jan, range_sep),
+  sectors_counted = c(nrow(counted_jan), nrow(counted_sep)),
+  sectors_domain = c(sum(sectors$dist_jan <= 2 * range_jan), sum(sectors$dist_sep <= 2 * range_sep)),
+  sectors_all = nrow(sectors)
+)
+
+sectors |>
+  summarise(
+    excluded_jan = sum(dist_jan > 2 * range_jan),
+    excluded_sep = sum(dist_sep > 2 * range_sep),
+    .by = region
+  ) |>
+  filter(excluded_jan > 0 | excluded_sep > 0) |>
+  arrange(desc(excluded_jan))
+
+# Predict to sectors within twice the range of a sector counted in that month.
+# Years are those in the data of each month (September starts in 1973)
+nd_jan <- sectors |>
+  filter(dist_jan <= 2 * range_jan) |>
+  crossing(year = sort(unique(m_jan$data$year))) |>
+  mutate(method = factor("L", levels = levels(m_jan$data$method)))
+
+nd_sep <- sectors |>
+  filter(dist_sep <= 2 * range_sep) |>
+  crossing(year = sort(unique(m_sep$data$year))) |>
+  mutate(method = factor("L", levels = levels(m_sep$data$method)))
+```
+
+## Predict
+
+```{r predict}
+# Point predictions for maps
+tic()
+p_jan <- predict(m_jan, newdata = nd_jan, type = "response")
+p_sep <- predict(m_sep, newdata = nd_sep, type = "response")
+toc()
+
+pred <- bind_rows(
+  p_jan |> mutate(month = "January"),
+  p_sep |> mutate(month = "September")
+) |>
+  select(site, county, region, habitat, X, Y, lon, lat, area, year, month, est)
+
+write_csv(pred, paste0(home, "/output/pred_sectors.csv"))
+```
+
+## Simulate and calculate index
+We draw 250 times from the joint precision matrix and calculate the index with `get_index_sims()`, which sums the predicted counts over sectors in each year and draw. All sectors and years are predicted in each call, so each draw is a sample of the whole time series, and the regional indices use the rows of the same draws that are in the region. One call with 250 draws needs about 20 GB of memory, so we simulate in 5 batches of 50 draws (about 6 GB) and combine the draws, which are independent across batches. The index is the median and 95% quantiles of the totals across draws, as in `get_index_sims()`.
+
+```{r simulate}
+set.seed(99)
+
+nsim <- 250
+n_batch <- 5
+
+# Totals per year and draw for Sweden and each region, from the rows of one simulation matrix
+region_sims <- function(sims, nd) {
+  map(c("Sweden", sort(unique(nd$region))), \(r) {
+    x <- if (r == "Sweden") sims else sims[nd$region == r, , drop = FALSE]
+    # Subsetting drops the attributes that get_index_sims() needs
+    attr(x, "time") <- "year"
+    attr(x, "link") <- "log"
+    suppressMessages(get_index_sims(x, return_sims = TRUE)) |> mutate(region = r)
+  }) |>
+    list_rbind()
+}
+
+# Simulate in batches of draws (each with all sectors and years), and keep only the totals
+simulate_index <- function(m, nd) {
+  map(seq_len(n_batch), \(b) {
+    sims <- predict(m, newdata = nd, nsim = nsim / n_batch)
+    out <- region_sims(sims, nd) |> mutate(.iteration = .iteration + (b - 1) * nsim / n_batch)
+    rm(sims)
+    gc()
+    out
+  }) |>
+    list_rbind()
+}
+
+tic()
+draws_jan <- simulate_index(m_jan, nd_jan)
+toc()
+
+tic()
+draws_sep <- simulate_index(m_sep, nd_sep)
+toc()
+
+index_draws <- bind_rows(
+  draws_jan |> mutate(month = "January"),
+  draws_sep |> mutate(month = "September")
+)
+
+index <- index_draws |>
+  summarise(
+    est = median(.value),
+    lwr = quantile(.value, 0.025),
+    upr = quantile(.value, 0.975),
+    sd_log = sd(log(.value)),
+    .by = c(region, year, month)
+  )
+
+write_csv(index, paste0(home, "/output/index.csv"))
+
+# Totals in each draw, to check the correlation of the index among years
+write_csv(index_draws, paste0(home, "/output/index_draws.csv"))
+```

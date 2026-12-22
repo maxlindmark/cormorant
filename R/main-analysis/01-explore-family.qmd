@@ -1,0 +1,159 @@
+---
+title: "Explore observation families"
+author: "Max Lindmark"
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+format:
+  html:
+    page-layout: full
+    embed-resources: true
+knitr:
+  opts_chunk:
+    fig.align: center
+editor: source
+execute:
+  echo: true
+  eval: true
+  cache: false
+---
+
+## Intro
+Compare the negative binomial (NB2), a two-component NB2 mixture (to account for some extreme counts due to flocking/schooling), and a delta model (to have more flexibility by splitting zeroes from counts) with a binomial and a zero-truncated NB2, using the simplest spatiotemporal structure (iid fields by year, shared between months). See [here](https://sdmtmb.github.io/sdmTMB/articles/model-description.html#observation-model-families) for details on parameterization etc. One thing to note is that bird-counts are heavy-tailed. The largest 1% of counts hold over a third of all birds. We choose the family based on residuals, `sanity()`, and AIC. We make a decision here and focus the model selection on model structure, what it include etc. 
+
+## Load packages
+
+```{r lib}
+#| message: false
+#| warning: false
+
+library(tidyverse)
+library(tidylog)
+library(sdmTMB)
+library(tictoc)
+
+library(ggsidekick)
+theme_set(theme_sleek()) # devtools::install_github("seananderson/ggsidekick") # not on CRAN
+
+# Set path
+home <- here::here()
+```
+
+## Read data
+
+```{r read data}
+#| message: false
+#| warning: false
+
+d <- read_csv(paste0(home, "/data/clean/counts.csv")) |>
+  mutate(
+    month_f = as.factor(month),
+    method = relevel(as.factor(method), ref = "L"),
+    log_area = log(area)
+  )
+```
+
+## Make mesh
+A coarser mesh than for the final models, to speed up fitting.
+
+```{r mesh}
+#| message: false
+#| warning: false
+
+mesh <- make_mesh(d, xy_cols = c("X", "Y"), cutoff = 15)
+
+mesh$mesh$n
+
+ggplot() +
+  inlabru::gg(mesh$mesh) +
+  coord_fixed() +
+  geom_point(aes(X, Y), data = d |> distinct(X, Y), alpha = 0.2, size = 0.3) +
+  labs(x = "Easting (km)", y = "Northing (km)")
+```
+
+## Fit models
+All models have log sector area (km²) as a covariate, since the response is a count per sector and sectors vary from 0.01 to 137 km². They also have a separate random walk intercept per month (`rw0`, i.e. the first year gets a mean-zero prior so that the fixed month effects are identified), a spatially varying effect of month (one persistent spatial field per month), and iid spatiotemporal fields by year.
+
+```{r fit}
+#| message: false
+#| warning: false
+
+tic()
+m_nb2 <- sdmTMB(count ~ 0 + month_f + method + log_area,
+  data = d,
+  mesh = mesh,
+  family = nbinom2(),
+  time = "year",
+  time_varying = ~ 0 + month_f,
+  time_varying_type = "rw0",
+  spatial = "off",
+  spatial_varying = ~ 0 + month_f,
+  spatiotemporal = "iid"
+)
+toc()
+
+tic()
+# The extra Newton steps after nlminb hit a NaN objective for the mixture, so we skip them and check convergence with sanity()
+m_mix <- update(m_nb2, family = nbinom2_mix(), control = sdmTMBcontrol(newton_loops = 0))
+toc()
+
+tic()
+m_delta <- update(m_nb2, family = delta_truncated_nbinom2())
+toc()
+
+sanity(m_nb2)
+sanity(m_mix)
+sanity(m_delta)
+```
+
+## AIC
+
+```{r aic}
+#| message: false
+#| warning: false
+
+AIC(m_nb2, m_mix, m_delta) |>
+  rownames_to_column("model") |>
+  mutate(delta_AIC = AIC - min(AIC)) |>
+  arrange(delta_AIC)
+```
+
+## Residuals
+Simulation-based randomized quantile residuals (DHARMa-style).
+
+```{r residuals}
+#| message: false
+#| warning: false
+
+set.seed(1)
+
+res <- bind_rows(
+  simulate(m_nb2, nsim = 200, type = "mle-mvn") |>
+    dharma_residuals(m_nb2, plot = FALSE) |>
+    mutate(model = "NB2"),
+  simulate(m_mix, nsim = 200, type = "mle-mvn") |>
+    dharma_residuals(m_mix, plot = FALSE) |>
+    mutate(model = "NB2 mixture"),
+  simulate(m_delta, nsim = 200, type = "mle-mvn") |>
+    dharma_residuals(m_delta, plot = FALSE) |>
+    mutate(model = "Delta truncated NB2")
+)
+
+ggplot(res, aes(expected, observed)) +
+  geom_point(color = "grey30", shape = 21, size = 0.6) +
+  geom_abline(col = "tomato3", linewidth = 1) +
+  facet_wrap(~model) +
+  theme(aspect.ratio = 1) +
+  labs(x = "Expected", y = "Observed")
+
+ggsave(paste0(home, "/figures/supp/qq_family.pdf"), width = 18, height = 8, units = "cm")
+```
+
+## Save
+
+```{r save}
+#| message: false
+#| warning: false
+
+saveRDS(strip_sdmTMB(m_nb2), paste0(home, "/output/m_family_nb2.rds"))
+saveRDS(strip_sdmTMB(m_mix), paste0(home, "/output/m_family_mix.rds"))
+saveRDS(strip_sdmTMB(m_delta), paste0(home, "/output/m_family_delta.rds"))
+```

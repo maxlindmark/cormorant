@@ -1,0 +1,186 @@
+---
+title: "Fit spatiotemporal models and select the spatiotemporal structure"
+author: "Max Lindmark"
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+format:
+  html:
+    page-layout: full
+    embed-resources: true
+knitr:
+  opts_chunk:
+    fig.align: center
+editor: source
+execute:
+  echo: true
+  eval: true
+  cache: false
+---
+
+## Intro
+Fit four models that differ in how the spatiotemporal random effects are structured, and compare them with AIC. Two are joint models of January and September, where the spatiotemporal field of a year is shared between the months. Two are separate models for January and September, where each month has its own fields and all parameters are month-specific. The AIC of the separate models is the sum of the AIC of the January and September models, since together they are one model fitted to the same data.
+
+We use a delta model with a binomial and a zero-truncated negative binomial (NB2) component, see `01-explore-family.qmd`.
+
+## Load packages
+
+```{r lib}
+#| message: false
+#| warning: false
+
+library(tidyverse)
+library(tidylog)
+library(sdmTMB)
+library(tictoc)
+library(knitr)
+
+library(ggsidekick)
+theme_set(theme_sleek()) # devtools::install_github("seananderson/ggsidekick") # not on CRAN
+
+# Set path
+home <- here::here()
+```
+
+## Read data
+
+```{r read data}
+#| message: false
+
+d <- read_csv(paste0(home, "/data/clean/counts.csv")) |>
+  mutate(
+    month_f = as.factor(month),
+    method = relevel(as.factor(method), ref = "L"),
+    log_area = log(area)
+  )
+
+d_jan <- d |> filter(month == "January") |> droplevels()
+d_sep <- d |> filter(month == "September") |> droplevels()
+```
+
+## Make mesh
+We make the mesh from all data, and use the same triangulation for the monthly models.
+
+```{r mesh}
+mesh <- make_mesh(d, xy_cols = c("X", "Y"), cutoff = 10)
+mesh_jan <- make_mesh(d_jan, xy_cols = c("X", "Y"), mesh = mesh$mesh)
+mesh_sep <- make_mesh(d_sep, xy_cols = c("X", "Y"), mesh = mesh$mesh)
+
+mesh$mesh$n
+
+ggplot() +
+  inlabru::gg(mesh$mesh) +
+  coord_fixed() +
+  geom_point(aes(X, Y), data = d |> distinct(X, Y), alpha = 0.2, size = 0.3) +
+  labs(x = "Easting (km)", y = "Northing (km)")
+
+ggsave(paste0(home, "/figures/supp/mesh.pdf"), width = 9, height = 13, units = "cm")
+```
+
+## Fit models
+All models have survey method and log sector area (km²) as covariates, a random walk intercept by month (`rw0`, the first year has a mean-zero prior so that the fixed intercepts are identified), and a persistent spatial field by month.
+
+```{r fit joint}
+# Combined models: one spatiotemporal field per year, shared between months
+tic()
+m_joint_ar1 <- sdmTMB(count ~ 0 + month_f + method + log_area,
+  data = d,
+  mesh = mesh,
+  family = delta_truncated_nbinom2(),
+  time = "year",
+  time_varying = ~ 0 + month_f,
+  time_varying_type = "rw0",
+  spatial = "off",
+  spatial_varying = ~ 0 + month_f,
+  spatiotemporal = "ar1"
+)
+toc()
+
+tic()
+m_joint_iid <- update(m_joint_ar1, spatiotemporal = "iid")
+toc()
+```
+
+```{r fit separate}
+# Separate models: one spatiotemporal field per year and month, all parameters month-specific
+tic()
+m_jan_ar1 <- sdmTMB(count ~ 1 + method + log_area,
+  data = d_jan,
+  mesh = mesh_jan,
+  family = delta_truncated_nbinom2(),
+  time = "year",
+  time_varying = ~ 1,
+  time_varying_type = "rw0",
+  spatial = "on",
+  spatiotemporal = "ar1"
+)
+toc()
+
+tic()
+# The spatial field collapses to zero in September (sigma_O < 0.01) since the AR1 field (rho ~0.99) absorbs it, so we drop it
+m_sep_ar1 <- update(m_jan_ar1, data = d_sep, mesh = mesh_sep, spatial = "off")
+toc()
+
+tic()
+m_jan_iid <- update(m_jan_ar1, spatiotemporal = "iid")
+toc()
+
+tic()
+m_sep_iid <- update(m_jan_ar1, data = d_sep, mesh = mesh_sep, spatiotemporal = "iid")
+toc()
+```
+
+## Check models
+
+```{r sanity}
+sanity(m_joint_ar1)
+sanity(m_joint_iid)
+sanity(m_jan_ar1)
+sanity(m_sep_ar1)
+sanity(m_jan_iid)
+sanity(m_sep_iid)
+
+m_joint_ar1
+m_jan_ar1
+m_sep_ar1
+```
+
+## Model selection
+
+```{r aic}
+aic <- tibble(
+  Assumptions = c(
+    "Spatiotemporal anomalies shared between months, correlated among years (AR1)",
+    "Spatiotemporal anomalies shared between months, independent among years",
+    "Month-specific spatiotemporal anomalies correlated among years (AR1); all parameters month-specific",
+    "Month-specific spatiotemporal anomalies independent among years; all parameters month-specific"
+  ),
+  Formula = c(
+    "Joint model, time = year, spatiotemporal = \"ar1\"",
+    "Joint model, time = year, spatiotemporal = \"iid\"",
+    "Separate January and September models, spatiotemporal = \"ar1\"",
+    "Separate January and September models, spatiotemporal = \"iid\""
+  ),
+  AIC = c(
+    AIC(m_joint_ar1),
+    AIC(m_joint_iid),
+    AIC(m_jan_ar1) + AIC(m_sep_ar1),
+    AIC(m_jan_iid) + AIC(m_sep_iid)
+  )
+) |>
+  mutate(dAIC = AIC - min(AIC)) |>
+  arrange(dAIC)
+
+kable(aic, digits = 1, col.names = c("Assumptions", "Formula", "AIC", "ΔAIC"))
+
+write_csv(aic, paste0(home, "/output/aic_spatiotemporal.csv"))
+```
+
+## Save
+
+```{r save}
+saveRDS(strip_sdmTMB(m_joint_ar1), paste0(home, "/output/m_joint_ar1.rds"))
+saveRDS(strip_sdmTMB(m_joint_iid), paste0(home, "/output/m_joint_iid.rds"))
+saveRDS(strip_sdmTMB(m_jan_ar1), paste0(home, "/output/m_jan_ar1.rds"))
+saveRDS(strip_sdmTMB(m_sep_ar1), paste0(home, "/output/m_sep_ar1.rds"))
+saveRDS(strip_sdmTMB(m_jan_iid), paste0(home, "/output/m_jan_iid.rds"))
+saveRDS(strip_sdmTMB(m_sep_iid), paste0(home, "/output/m_sep_iid.rds"))
+```

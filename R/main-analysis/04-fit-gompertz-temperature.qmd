@@ -1,0 +1,635 @@
+---
+title: "Fit state-space Gompertz models to the January regional indices, with winter temperature"
+author: "Max Lindmark"
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+format:
+  html:
+    page-layout: full
+    embed-resources: true
+knitr:
+  opts_chunk:
+    fig.align: center
+editor: source
+execute:
+  echo: true
+  eval: true
+  cache: false
+---
+
+## Intro
+Fit a state-space Gompertz model to the January index of each region (`03-make-index.qmd`), following Thorson (2024, Chapter 3, Code 3.2):
+
+$$
+\log(d_t) = \alpha + \rho \log(d_{t-1}) + \epsilon_t, \quad \epsilon_t \sim \mathrm{Normal}(0, \sigma^2_P), \qquad K = e^{\alpha / (1 - \rho)}
+$$
+
+$$
+\log(b_t) \sim \mathrm{Normal}(\log(d_t) + \gamma T_t, \hat{\sigma}^2_t + \sigma^2_M)
+$$
+
+where $b_t$ is the index, $\hat{\sigma}_t$ its SD from `03-make-index.qmd` (treated as known), $\sigma_M$ extra observation error, and $T_t$ the Nov–Jan temperature anomaly (°C, from a linear trend per region; `R/prepare-data/02-join-temperature.qmd`). We use data from 1971, the first year with cormorants in the January counts, and exclude regions with few January counts.
+
+## Load packages
+
+```{r lib}
+#| message: false
+#| warning: false
+
+library(tidyverse)
+library(tidylog)
+library(RTMB)
+library(sf)
+library(patchwork)
+
+library(ggsidekick)
+theme_set(theme_sleek()) # devtools::install_github("seananderson/ggsidekick") # not on CRAN
+
+# Set path
+home <- here::here()
+```
+
+## Read data
+
+```{r read data}
+#| message: false
+
+d <- read_csv(paste0(home, "/output/index.csv")) |>
+  filter(
+    month == "January",
+    region != "Sweden",
+    year >= 1971
+  ) |>
+  mutate(log_est = log(est))
+
+ggplot(d, aes(year, exp(log_est))) +
+  geom_ribbon(aes(ymin = exp(log_est - 1.96 * sd_log), ymax = exp(log_est + 1.96 * sd_log)),
+    alpha = 0.3
+  ) +
+  geom_line() +
+  facet_wrap(~region, scales = "free_y", ncol = 3) +
+  # facet_wrap(~region) +
+  labs(x = "Year", y = "Index (January)")
+```
+
+Number of sectors counted in January per region and year. Where a region has (almost) no counts, its index comes from the model (the national random walk intercept and the spatial field), not from data in that region. We exclude regions with a median of less than 5 sectors counted per year, which are Northern Sweden, Uppsala and Gävleborg (they have 0–4 sectors in most years, while all other regions have 16 or more).
+
+```{r coverage}
+#| message: false
+
+# Same regions as in 03-make-index.qmd
+coverage <- read_csv(paste0(home, "/data/clean/counts.csv")) |>
+  filter(month == "January", year >= 1971) |>
+  mutate(region = ifelse(county %in% c(
+    "Dalarnas län", "Jönköpings län", "Kronobergs län",
+    "Värmlands län", "Västmanlands län", "Örebro län"
+  ),
+  "Inland counties", region
+  )) |>
+  count(region, year, name = "n_sectors") |>
+  complete(region, year = 1971:2025, fill = list(n_sectors = 0))
+
+coverage |>
+  summarise(
+    median_sectors = median(n_sectors),
+    years_no_counts = sum(n_sectors == 0),
+    years_lt5 = sum(n_sectors < 5),
+    .by = region
+  ) |>
+  arrange(median_sectors)
+
+ggplot(coverage, aes(year, n_sectors)) +
+  geom_col() +
+  facet_wrap(~region, scales = "free_y", ncol = 3) +
+  labs(x = "Year", y = "Sectors counted in January")
+
+keep <- coverage |>
+  summarise(median_sectors = median(n_sectors), .by = region) |>
+  filter(median_sectors >= 5) |>
+  pull(region)
+
+d <- d |> filter(region %in% keep)
+```
+
+## Correlation of the index among years
+The Gompertz model treats the SD of the log index as independent among years. Here we check how correlated the log index is among adjacent years across the simulation draws in `03-make-index.qmd`.
+
+```{r index correlation}
+#| message: false
+
+read_csv(paste0(home, "/output/index_draws.csv")) |>
+  filter(month == "January", region %in% unique(d$region), year >= 1971) |>
+  arrange(region, .iteration, year) |>
+  mutate(log_value = log(.value), log_value_next = lead(log_value), .by = c(region, .iteration)) |>
+  drop_na(log_value_next) |>
+  # Correlation between year t and t + 1 across draws, then averaged over years
+  summarise(r = cor(log_value, log_value_next), .by = c(region, year)) |>
+  summarise(mean_lag1_cor = mean(r), min_lag1_cor = min(r), .by = region) |>
+  arrange(desc(mean_lag1_cor))
+```
+
+## Temperature
+Nov–Jan mean temperature before each January count (November and December are from the previous calendar year), averaged over all sectors in the region, as the anomaly from a linear trend per region.
+
+```{r temperature}
+#| message: false
+
+# Same regions as in 03-make-index.qmd
+sector_region <- read_csv(paste0(home, "/data/clean/sectors.csv")) |>
+  mutate(region = ifelse(county %in% c(
+    "Dalarnas län", "Jönköpings län", "Kronobergs län",
+    "Värmlands län", "Västmanlands län", "Örebro län"
+  ),
+  "Inland counties", region
+  )) |>
+  select(site, region)
+
+temp <- read_csv(paste0(home, "/data/clean/sector_temperature.csv")) |>
+  arrange(site, year) |>
+  mutate(
+    temp_nov = lag(temp_11),
+    temp_dec = lag(temp_12),
+    .by = site
+  ) |>
+  mutate(temp_nov_jan = (temp_nov + temp_dec + temp_1) / 3) |>
+  left_join(sector_region, by = "site") |>
+  summarise(temp_nov_jan = mean(temp_nov_jan), .by = c(region, year)) |>
+  filter(year >= 1971) |>
+  mutate(temp_anom = residuals(lm(temp_nov_jan ~ year)), .by = region)
+
+# Warming trend (°C per decade)
+temp |>
+  summarise(trend_decade = 10 * coef(lm(temp_nov_jan ~ year))[[2]], .by = region)
+
+d <- d |>
+  left_join(temp |> select(region, year, temp_anom), by = c("region", "year"))
+
+stopifnot(!anyNA(d$temp_anom))
+
+ggplot(d, aes(year, temp_anom)) +
+  geom_hline(yintercept = 0, linetype = 2, alpha = 0.5) +
+  geom_line() +
+  facet_wrap(~region, ncol = 3) +
+  labs(x = "Year", y = "Nov–Jan temperature anomaly (°C)")
+```
+
+## Fit models
+
+All regions have the same years, so the parameters are the same for all regions. 
+
+```{r model}
+parameters <- list(
+  log_d0 = 0,
+  log_sigmaP = 1,
+  log_sigmaM = 1,
+  alpha = 0,
+  rho = 0,
+  gamma = 0,
+  log_d_t = rep(0, n_distinct(d$year))
+)
+
+f <- function(parms) {
+  getAll(dat, parms, warn = FALSE)
+  
+  ## Optional (enables extra RTMB features)
+  log_b_t <- OBS(log_b_t)
+  
+  ## Initialize joint negative log likelihood
+  nll <- 0
+  
+  ## Random effects: log abundance in the first year, and in each year given the year before
+  nll <- nll - dnorm(
+    log_d_t[1], 
+    log_d0, 
+    exp(log_sigmaP),
+    log = TRUE)
+  
+  nll <- nll - sum(
+    dnorm(
+      log_d_t[-1], alpha + rho * log_d_t[-length(log_d_t)],
+      exp(log_sigmaP),
+      log = TRUE
+    )
+  )
+  
+  ## Data (log b_t ~ Normal(log d_t + γ T_t, sd_t² + σM²))
+  # Calculate how "high" the observed index sits on curve given the parameters we look for.
+  # Winter temperature changes how many of the population are counted in January
+  nll <- nll - sum(
+    dnorm(
+      log_b_t,
+      log_d_t + gamma * temp_t,
+      sqrt(sd_t^2 + exp(log_sigmaM)^2),
+      log = TRUE
+    )
+  )
+  ## Standard model (Thorson 2024, Code 3.2): ignore the SD of the index and estimate all observation error
+  # nll <- nll - sum(dnorm(log_b_t, log_d_t, exp(log_sigmaM), log = TRUE))
+  ## Get uncertainties of log abundance, carrying capacity and the growth rate at the initial density (log(d_1972 / d_1971))
+  log_K <- alpha / (1 - rho)
+  r0 <- alpha + (rho - 1) * log_d0
+  ADREPORT(log_d_t)
+  ADREPORT(log_K)
+  ADREPORT(r0)
+  ## Return
+  nll
+}
+
+# Fit one region. When sigmaM is at the boundary (~0), the SEs can be NaN (this happens in Skåne with
+# temperature) because the likelihood is flat in log_sigmaM. Then we get the SEs from a refit with sigmaM fixed
+# at ~0, which has the same optimum. opt (estimates, likelihood) is always from the full model
+fit_region <- function(map = list()) {
+  obj <- MakeADFun(f, parameters, random = "log_d_t", map = map, silent = TRUE)
+  opt <- nlminb(obj$par, obj$fn, obj$gr)
+  sdr <- sdreport(obj)
+
+  if (anyNA(sqrt(diag(sdr$cov.fixed))) && exp(opt$par[["log_sigmaM"]]) < 0.01) {
+    p_fix <- parameters
+    p_fix$log_sigmaM <- log(1e-4)
+    obj_fix <- MakeADFun(f, p_fix, random = "log_d_t", map = c(map, list(log_sigmaM = factor(NA))), silent = TRUE)
+    nlminb(obj_fix$par, obj_fix$fn, obj_fix$gr)
+    sdr <- sdreport(obj_fix)
+  }
+
+  list(data = dr, opt = opt, sdr = sdr)
+}
+
+# Fit to each region
+fits <- list()
+
+for (r in sort(unique(d$region))) {
+  dr <- d |> filter(region == r)
+  dat <- list(log_b_t = dr$log_est, sd_t = dr$sd_log, temp_t = dr$temp_anom)
+
+  fits[[r]] <- fit_region()
+}
+```
+
+## Check models
+
+```{r check}
+check <- map(names(fits), \(r) tibble(
+  region = r,
+  convergence = fits[[r]]$opt$convergence,
+  pdHess = fits[[r]]$sdr$pdHess,
+  max_gradient = max(abs(fits[[r]]$sdr$gradient.fixed)),
+  sigmaP = exp(fits[[r]]$opt$par[["log_sigmaP"]]),
+  sigmaM = exp(fits[[r]]$opt$par[["log_sigmaM"]]),
+  gamma = fits[[r]]$opt$par[["gamma"]]
+)) |>
+  list_rbind()
+
+check
+```
+
+Regions where the process error $\sigma_P$ is estimated at zero are kept, but flagged (`sigmaP_zero`). In these the index SD is larger than the variation in the index among years, so all variation is attributed to observation error and the state is a deterministic curve, and the confidence intervals of $\rho$ and $K$ are likely too narrow.
+
+```{r flag}
+keep_fit <- names(fits)
+
+check |>
+  filter(sigmaP < 0.01) |>
+  pull(region)
+```
+
+## Results
+
+```{r extract}
+pars <- map(keep_fit, \(r) {
+  sdr <- fits[[r]]$sdr
+  log_K <- summary(sdr, "report")["log_K", ]
+  r0_rep <- summary(sdr, "report")["r0", ]
+  tibble(
+    region = r,
+    rho = sdr$par.fixed[["rho"]],
+    rho_se = sqrt(diag(sdr$cov.fixed))[["rho"]],
+    gamma = sdr$par.fixed[["gamma"]],
+    gamma_se = sqrt(diag(sdr$cov.fixed))[["gamma"]],
+    K = exp(log_K[["Estimate"]]),
+    K_lwr = exp(log_K[["Estimate"]] - 1.96 * log_K[["Std. Error"]]),
+    K_upr = exp(log_K[["Estimate"]] + 1.96 * log_K[["Std. Error"]]),
+    r0 = r0_rep[["Estimate"]],
+    r0_lwr = r0_rep[["Estimate"]] - 1.96 * r0_rep[["Std. Error"]],
+    r0_upr = r0_rep[["Estimate"]] + 1.96 * r0_rep[["Std. Error"]]
+  )
+}) |>
+  list_rbind() |>
+  mutate(
+    rho_lwr = rho - 1.96 * rho_se,
+    rho_upr = rho + 1.96 * rho_se,
+    gamma_lwr = gamma - 1.96 * gamma_se,
+    gamma_upr = gamma + 1.96 * gamma_se,
+    beta = 1 - rho,
+    half_life = ifelse(rho > 0 & rho < 1, log(0.5) / log(rho), NA)
+  ) |>
+  left_join(check |> select(region, convergence, pdHess, sigmaP, sigmaM), by = "region") |>
+  mutate(sigmaP_zero = sigmaP < 0.01)
+
+pars |>
+  mutate(across(where(is.double), \(x) signif(x, 3)))
+
+states <- map(keep_fit, \(r) {
+  rep <- summary(fits[[r]]$sdr, "report")
+  rep <- rep[rownames(rep) == "log_d_t", ]
+  fits[[r]]$data |>
+    select(region, year, log_est, sd_log, temp_anom) |>
+    mutate(
+      log_d_t = rep[, "Estimate"],
+      log_d_t_se = rep[, "Std. Error"]
+    )
+}) |>
+  list_rbind()
+
+# K is only estimated where the population has levelled off. In regions that are still increasing, the 95% CI
+# of K spans more than an order of magnitude, or K is below the recent index (a population that is still
+# increasing cannot be above K), so we don't report K there
+index_recent <- states |>
+  filter(year > max(year) - 5) |>
+  summarise(index_recent = mean(exp(log_est)), .by = region)
+
+pars <- pars |>
+  left_join(index_recent, by = "region") |>
+  mutate(K_estimated = !is.na(K_lwr) & K_upr / K_lwr < 10 & K >= index_recent)
+
+pars |>
+  select(region, K, K_lwr, K_upr, index_recent, K_estimated)
+
+write_csv(pars, paste0(home, "/output/gompertz_temp_pars.csv"))
+
+# Order of the regions in the plots, roughly from northwest via south and southeast to east
+region_order <- c(
+  "Inland counties", "Västra Götalands län", "Hallands län", "Skåne län", "Blekinge län",
+  "Kalmar län", "Gotlands län", "Östergötlands län", "Södermanlands län", "Stockholms län"
+)
+stopifnot(setequal(region_order, pars$region))
+write_csv(states, paste0(home, "/output/gompertz_temp_states.csv"))
+```
+
+```{r plot rho}
+pars |>
+  filter(pdHess) |>
+  ggplot(aes(rho, fct_reorder(region, rho))) +
+  geom_pointrange(aes(xmin = rho_lwr, xmax = rho_upr)) +
+  geom_vline(xintercept = 1, linetype = 2, alpha = 0.5) +
+  labs(x = expression(rho ~ "(1 = random walk, no density dependence)"), y = "")
+```
+
+```{r plot K}
+#| fig-height: 9
+#| fig-width: 7
+
+# K is not estimated in regions that are still increasing (see K_estimated), so we don't plot it there
+states |>
+  left_join(pars |> select(region, K, K_lwr, K_upr, K_estimated, pdHess), by = "region") |>
+  filter(pdHess) |>
+  mutate(
+    across(c(K, K_lwr, K_upr), \(x) ifelse(K_estimated, x, NA)),
+    region = factor(region, levels = region_order)
+  ) |>
+  ggplot(aes(year)) +
+  # geom_errorbar(aes(ymin = exp(log_est - 1.96 * sd_log), ymax = exp(log_est + 1.96 * sd_log)),
+  #               width = 0, color = "grey50", alpha = 0.5) +
+  geom_ribbon(aes(ymin = K_lwr, ymax = K_upr),
+    fill = "steelblue", linetype = 2,
+    alpha = 0.1
+  ) +
+  geom_point(aes(y = exp(log_est)), size = 0.6, color = "grey30") +
+  geom_ribbon(aes(ymin = exp(log_d_t - 1.96 * log_d_t_se), ymax = exp(log_d_t + 1.96 * log_d_t_se)),
+    fill = "forestgreen", alpha = 0.3
+  ) +
+  geom_line(aes(y = exp(log_d_t)), color = "forestgreen") +
+  geom_hline(aes(yintercept = K), color = "steelblue", linetype = 2) +
+  ggh4x::facet_manual(~region, design = "AB\nCD\nEF\nGH\nIJ", scales = "free_y") +
+  labs(x = "Year", y = "Index (January)")
+```
+
+## Map and time series
+Predicted counts per sector in January in the last year (a), and the index with the Gompertz state by region (b). The region borders in the map have the same colour as the region in the time series.
+
+```{r plot map}
+#| message: false
+#| fig-height: 9
+#| fig-width: 12
+
+# Colour per region, used for the region borders in the map and the lines in the time series. Mostly Dark2, chosen so that neighbouring regions have clearly different colours
+region_cols <- c(
+  "Inland counties" = "#A6761D", "Västra Götalands län" = "#386CB0", "Hallands län" = "#1B9E77",
+  "Skåne län" = "#E6AB02", "Blekinge län" = "#D95F02", "Kalmar län" = "#66A61E", "Gotlands län" = "#7570B3",
+  "Östergötlands län" = "#E7298A", "Södermanlands län" = "#666666", "Stockholms län" = "#17BECF"
+)
+
+# Map of predicted counts per sector in January in the last year
+pred_last <- read_csv(paste0(home, "/output/pred_sectors.csv")) |>
+  filter(month == "January", year == max(year))
+
+sector_poly <- st_read(paste0(home, "/data/shapefiles/sektorer_kust_inland/sektorer_kust_inland.shp"), quiet = TRUE) |>
+  select(site) |>
+  inner_join(pred_last, by = "site")
+
+# County polygons. The county names in the data have " län" (and a genitive s) added
+lan <- rnaturalearth::ne_states(country = "Sweden", returnclass = "sf") |>
+  st_transform(3006) |>
+  select(name)
+
+# The inland counties are merged into one outline (Örebro is spelled Orebro in rnaturalearth)
+inland <- c("Dalarna", "Jönköping", "Kronoberg", "Värmland", "Västmanland", "Orebro")
+lan_gomp <- lan |>
+  mutate(name = ifelse(name %in% inland, "Inland counties", name)) |>
+  group_by(name) |>
+  summarise() |>
+  inner_join(tibble(region = pars$region, name = str_remove(pars$region, "s? län$")), by = "name")
+stopifnot(setequal(lan_gomp$region, pars$region))
+
+# Map extent from the coastal regions, so the inland counties (which reach far north) are cut at the top
+bb <- st_bbox(lan_gomp |> filter(region != "Inland counties"))
+
+p_map <- ggplot() +
+  geom_sf(data = lan, fill = "white", color = "grey60", linewidth = 0.15) +
+  # Outline in the same colour as the fill so that small sectors show up. Sectors are semi-transparent so that the county borders stand out
+  geom_sf(data = sector_poly |> arrange(est), aes(fill = est, color = after_scale(alpha(fill, 0.6))), alpha = 0.6, linewidth = 0.3) +
+  # White halo behind the county borders, to separate them from the sectors
+  geom_sf(data = lan_gomp, color = "white", fill = NA, linewidth = 1.6) +
+  geom_sf(data = lan_gomp, aes(color = region), fill = NA, linewidth = 0.8) +
+  # Very small predictions are shown as the lowest colour, as in 06-plot-maps.qmd
+  scale_fill_viridis_c(
+    trans = "log10", limits = c(0.01, NA), oob = scales::squish,
+    labels = scales::label_number(drop0trailing = TRUE),
+    name = paste("Predicted count\nJanuary", max(pred_last$year))
+  ) +
+  scale_color_manual(values = region_cols, guide = "none") +
+  coord_sf(xlim = bb[c("xmin", "xmax")], ylim = bb[c("ymin", "ymax")]) +
+  labs(x = "Longitude", y = "Latitude") +
+  guides(fill = guide_colorbar(title.position = "top")) +
+  # Legend inside the map, in the sea in the bottom right corner
+  theme(
+    legend.position = "inside", legend.position.inside = c(0.98, 0.02), legend.justification = c(1, 0),
+    legend.direction = "horizontal", legend.key.width = unit(0.6, "cm"), legend.key.height = unit(0.25, "cm"),
+    legend.title = element_text(size = 7), legend.text = element_text(size = 6),
+    legend.background = element_blank()
+  )
+
+# Time series with the Gompertz state in the region colour. K is not estimated in regions that are still increasing, so we don't plot it there
+d_ts <- states |>
+  left_join(pars |> select(region, K, K_lwr, K_upr, K_estimated, pdHess), by = "region") |>
+  filter(pdHess) |>
+  mutate(
+    across(c(K, K_lwr, K_upr), \(x) ifelse(K_estimated, x, NA)),
+    region = factor(region, levels = region_order)
+  )
+
+p_ts <- ggplot(d_ts, aes(year)) +
+  geom_ribbon(aes(ymin = K_lwr, ymax = K_upr), fill = "grey50", alpha = 0.15) +
+  geom_hline(aes(yintercept = K), color = "grey30", linetype = 2) +
+  geom_point(aes(y = exp(log_est)), size = 0.6, color = "grey30") +
+  geom_ribbon(aes(ymin = exp(log_d_t - 1.96 * log_d_t_se), ymax = exp(log_d_t + 1.96 * log_d_t_se), fill = region),
+    alpha = 0.3
+  ) +
+  geom_line(aes(y = exp(log_d_t), color = region)) +
+  scale_color_manual(values = region_cols) +
+  scale_fill_manual(values = region_cols) +
+  # Facet titles in the region colour
+  ggh4x::facet_manual(~region,
+    design = "AB\nCD\nEF\nGH\nIJ", scales = "free_y",
+    # Drop " län" so that long names fit in the strips
+    labeller = as_labeller(\(x) str_remove(x, "s? län$")),
+    strip = ggh4x::strip_themed(text_x = ggh4x::elem_list_text(colour = region_cols[levels(d_ts$region)]))
+  ) +
+  scale_x_continuous(breaks = c(1980, 2020)) +
+  scale_y_continuous(breaks = scales::breaks_pretty(n = 3)) +
+  labs(x = "Year", y = "Index (January)") +
+  # Smaller text, so that the region names and axis labels fit in the narrow panels
+  theme(legend.position = "none", strip.text = element_text(size = 7.5), axis.text = element_text(size = 7))
+
+p_map + p_ts +
+  plot_layout(widths = c(1.5, 1)) +
+  plot_annotation(tag_levels = "a")
+
+# The map has a fixed aspect ratio, so the height is set so that the map is as high as the time series
+ggsave(paste0(home, "/figures/gompertz_temp.pdf"), width = 18, height = 12.2, units = "cm")
+```
+
+## Parameter estimates
+Gompertz parameters with 95% CI: the estimated $\alpha$, $\rho$, $\gamma$ (the effect of a 1 °C warmer Nov–Jan on the log January index), $\sigma_P$ and $\log(d_0)$, and the derived $K = e^{\alpha / (1 - \rho)}$ and $r_0 = \alpha + (\rho - 1) \log(d_0)$. $\alpha$ is the growth rate at $d = 1$ and therefore depends on the unit of the index, while $r_0$ is the expected growth rate (log $d_{1972} / d_{1971}$) at the initial density. $\sigma_P$ is estimated on the log scale, so its CI is back-transformed. $K$ is only shown where it is estimated (see `K_estimated`). $\sigma_M$ is estimated at the boundary (~0) in all regions. Wald CIs are not meaningful at the boundary, so we only show the CI of $\sigma_M$ where it is not at the boundary (> 0.01). Södermanland is shown separately, since its parameters are much more uncertain.
+
+```{r plot gompertz parameters}
+#| fig-height: 6
+#| fig-width: 7
+
+gomp_pars <- map(pars$region, \(r) {
+  est <- fits[[r]]$sdr$par.fixed
+  se <- sqrt(diag(fits[[r]]$sdr$cov.fixed))
+  out <- tibble(region = r, term = names(est), estimate = est, se = se)
+  # sigmaM fixed at ~0 to get the SEs (see fit_region()), so we take its estimate from the full model
+  if (!"log_sigmaM" %in% names(est)) {
+    out <- bind_rows(out, tibble(region = r, term = "log_sigmaM", estimate = fits[[r]]$opt$par[["log_sigmaM"]], se = NA))
+  }
+  out
+}) |>
+  list_rbind() |>
+  filter(term %in% c("alpha", "rho", "gamma", "log_sigmaP", "log_sigmaM", "log_d0")) |>
+  mutate(
+    lwr = estimate - 1.96 * se,
+    upr = estimate + 1.96 * se,
+    across(c(estimate, lwr, upr), \(x) ifelse(term %in% c("log_sigmaP", "log_sigmaM"), exp(x), x)),
+    # No CI for SDs at the boundary
+    across(c(lwr, upr), \(x) ifelse(term == "log_sigmaM" & estimate < 0.01, NA, x)),
+    term = recode(term, log_sigmaP = "sigma[P]", log_sigmaM = "sigma[M]", log_d0 = "log(d[0])", gamma = "gamma")
+  ) |>
+  select(region, term, estimate, lwr, upr) |>
+  bind_rows(pars |> filter(K_estimated) |> transmute(region, term = "K", estimate = K, lwr = K_lwr, upr = K_upr)) |>
+  bind_rows(pars |> transmute(region, term = "r[0]", estimate = r0, lwr = r0_lwr, upr = r0_upr)) |>
+  mutate(
+    term = factor(term, levels = c("alpha", "r[0]", "rho", "gamma", "K", "sigma[P]", "sigma[M]", "log(d[0])")),
+    group = ifelse(region == "Södermanlands län", "Södermanland", "Other regions"),
+    region = factor(region, levels = region_order)
+  )
+
+# One row of panels for a subset of the parameters, so that the eight parameters can be shown in two rows
+plot_pars <- function(terms) {
+  gomp_pars |>
+    filter(term %in% terms) |>
+    mutate(term = droplevels(term)) |>
+    ggplot(aes(estimate, fct_rev(region), color = region)) +
+    # rho = 1 means no density dependence
+    # gamma = 0 means no temperature effect
+    geom_vline(
+      data = tibble(term = factor(c("rho", "gamma"), levels = levels(gomp_pars$term)), x = c(1, 0)) |> filter(term %in% terms),
+      aes(xintercept = x), linetype = 2, alpha = 0.5
+    ) +
+    geom_errorbar(aes(xmin = lwr, xmax = upr), width = 0) +
+    geom_point(size = 1.2) +
+    # Södermanland in its own row, each panel with its own x-axis
+    ggh4x::facet_grid2(group ~ term,
+      scales = "free", space = "free_y", independent = "x",
+      labeller = labeller(term = label_parsed)
+    ) +
+    scale_x_continuous(breaks = scales::breaks_pretty(n = 3)) +
+    # Drop " län" so that the region names are shorter
+    scale_y_discrete(labels = \(x) str_remove(x, "s? län$")) +
+    scale_color_manual(values = region_cols, guide = "none") +
+    labs(x = "Estimate", y = "") +
+    # The y-axis already names the region, so no row labels
+    theme(strip.text.y = element_blank(), panel.spacing.x = unit(0.4, "cm"))
+}
+
+plot_pars(levels(gomp_pars$term)[1:4]) / plot_pars(levels(gomp_pars$term)[5:8])
+
+ggsave(paste0(home, "/figures/gompertz_parameters_temp.pdf"), width = 18, height = 15, units = "cm")
+```
+
+```{r table gompertz parameters}
+gomp_pars |>
+  mutate(value = ifelse(is.na(lwr), sprintf("%.3g", estimate), sprintf("%.3g (%.3g, %.3g)", estimate, lwr, upr))) |>
+  select(region, term, value) |>
+  pivot_wider(names_from = term, values_from = value) |>
+  knitr::kable(caption = "Gompertz parameters with 95% CI. $\\sigma_M$ has no CI where it is at the boundary (~0).")
+```
+
+## Population growth rate and density
+The Gompertz model implies that the population growth rate $\lambda_t = d_{t+1} / d_t$ declines with abundance: $\log(\lambda_t) = \alpha + (\rho - 1) \log(d_t)$. The population is at carrying capacity where the line crosses $\lambda = 1$. The CI uses the delta method with the covariance of $\alpha$ and $\rho$. Points are the observed ratios of the index in consecutive years. The vertical line is $K$ where it is estimated.
+
+```{r plot lambda}
+#| fig-height: 6
+#| fig-width: 11
+
+lambda <- map(pars$region, \(r) {
+  est <- fits[[r]]$sdr$par.fixed
+  V <- fits[[r]]$sdr$cov.fixed[c("alpha", "rho"), c("alpha", "rho")]
+  log_n <- seq(min(states$log_d_t[states$region == r]), max(states$log_d_t[states$region == r]), length.out = 100)
+  tibble(
+    region = r,
+    n = exp(log_n),
+    log_lambda = est[["alpha"]] + (est[["rho"]] - 1) * log_n,
+    se = sqrt(V[1, 1] + log_n^2 * V[2, 2] + 2 * log_n * V[1, 2])
+  )
+}) |>
+  list_rbind()
+
+lambda_obs <- states |>
+  arrange(region, year) |>
+  mutate(n = exp(log_est), lambda = exp(lead(log_est) - log_est), .by = region) |>
+  drop_na(lambda) |>
+  mutate(region = factor(region, levels = region_order))
+
+lambda <- lambda |> mutate(region = factor(region, levels = region_order))
+
+ggplot(lambda, aes(n)) +
+  geom_hline(yintercept = 1, linetype = 2, alpha = 0.5) +
+  geom_vline(data = pars |> filter(K_estimated) |> mutate(region = factor(region, levels = region_order)), aes(xintercept = K), color = "grey30", linetype = 2) +
+  geom_point(data = lambda_obs, aes(n, lambda), size = 0.6, color = "grey50") +
+  geom_ribbon(aes(ymin = exp(log_lambda - 1.96 * se), ymax = exp(log_lambda + 1.96 * se), fill = region), alpha = 0.3) +
+  geom_line(aes(y = exp(log_lambda), color = region)) +
+  scale_color_manual(values = region_cols, guide = "none") +
+  scale_fill_manual(values = region_cols, guide = "none") +
+  # Facet titles in the region colour
+  ggh4x::facet_wrap2(~region,
+    scales = "free", ncol = 4,
+    # Drop " län" so that the names are shorter, as in the other figures
+    labeller = as_labeller(\(x) str_remove(x, "s? län$")),
+    strip = ggh4x::strip_themed(text_x = ggh4x::elem_list_text(colour = region_cols[levels(lambda$region)]))
+  ) +
+  # Fewer breaks, so that the labels don't overlap in the narrow panels
+  scale_x_continuous(breaks = scales::breaks_pretty(n = 3)) +
+  labs(x = expression(d[t] ~ "(January index)"), y = expression(lambda[t] == d[t + 1] / d[t]))
+
+ggsave(paste0(home, "/figures/gompertz_lambda_temp.pdf"), width = 18, height = 11, units = "cm")
+```
