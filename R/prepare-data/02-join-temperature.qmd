@@ -1,0 +1,150 @@
+---
+title: "Join air temperature to the count sectors"
+author: "Max Lindmark"
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+format:
+  html:
+    embed-resources: true
+    fig-width: 8
+knitr:
+  opts_chunk:
+    fig.align: center
+editor: source
+execute:
+  echo: true
+  eval: true
+  cache: false
+---
+
+## Intro
+Extract monthly mean air temperature to each sector in the sector shapefile, for the winter temperature covariate in `04-fit-gompertz-temperature.qmd`. Temperature is from SMHI's gridded monthly mean air temperature (4 × 4 km, 1966–2025, `data/raw/SMHI_temp.nc`). The data are monthly means, so we can't calculate e.g. the number of days below freezing.
+
+The temperature of a sector is the area-weighted mean of the grid cells its polygon covers. The grid only covers land, so sectors that are (almost) entirely sea have no data. For those we use the nearest land cell.
+
+## Load packages
+
+```{r lib}
+#| message: false
+#| warning: false
+
+library(tidyverse)
+library(tidylog)
+library(sf)
+library(terra)
+library(exactextractr)
+
+library(ggsidekick)
+theme_set(theme_sleek()) # devtools::install_github("seananderson/ggsidekick") # not on CRAN
+
+# Set path
+home <- here::here()
+```
+
+## Read data
+
+```{r read data}
+#| message: false
+
+temp <- rast(paste0(home, "/data/raw/SMHI_temp.nc"))
+
+temp
+
+dates <- time(temp)
+names(temp) <- format(dates, "%Y-%m")
+
+# Sector polygons in the CRS of the temperature grid
+sectors <- st_read(paste0(home, "/data/shapefiles/sektorer_kust_inland/sektorer_kust_inland.shp"), quiet = TRUE) |>
+  dplyr::select(site) |>
+  st_transform(crs(temp))
+
+# Some sites have more than one polygon; union them so we get one value per site
+sectors <- sectors |>
+  summarise(geometry = st_union(geometry), .by = site)
+```
+
+## Extract temperature
+
+```{r extract}
+# Area-weighted mean per sector and month (NA if the polygon covers no land cells)
+temp_poly <- exact_extract(temp, sectors, fun = "mean", progress = FALSE)
+names(temp_poly) <- names(temp)
+temp_poly$site <- sectors$site
+
+# Sectors with no data
+missing <- temp_poly |>
+  filter(if_any(-site, is.na)) |>
+  pull(site)
+
+length(missing)
+```
+
+For the `r length(missing)` sectors without data, we use the nearest land cell.
+
+```{r nearest}
+land_cells <- as.data.frame(temp, xy = TRUE, na.rm = TRUE)
+
+land_pts <- land_cells |>
+  dplyr::select(x, y) |>
+  st_as_sf(coords = c("x", "y"), crs = crs(temp))
+
+sectors_missing <- sectors |> filter(site %in% missing)
+nearest <- st_nearest_feature(sectors_missing, land_pts)
+
+# Distance (km) to the nearest land cell
+dist_km <- as.numeric(st_distance(sectors_missing, land_pts[nearest, ], by_element = TRUE)) / 1000
+summary(dist_km)
+
+temp_near <- land_cells[nearest, names(temp)] |>
+  mutate(site = sectors_missing$site)
+
+temp_sector <- bind_rows(
+  temp_poly |> filter(!site %in% missing) |> mutate(source = "polygon"),
+  temp_near |> mutate(source = "nearest")
+)
+```
+
+## To long format
+
+```{r long}
+temp_long <- temp_sector |>
+  pivot_longer(-c(site, source), names_to = "ym", values_to = "temp") |>
+  mutate(
+    year = as.integer(str_sub(ym, 1, 4)),
+    month = as.integer(str_sub(ym, 6, 7))
+  ) |>
+  dplyr::select(site, year, month, temp, source)
+
+temp_long |> count(source)
+
+stopifnot(!anyNA(temp_long$temp))
+```
+
+## Plot data
+
+```{r plot}
+#| message: false
+
+habitat <- read_csv(paste0(home, "/data/clean/sectors.csv")) |>
+  dplyr::select(site, habitat)
+
+temp_long |>
+  filter(month %in% c(11, 12, 1)) |>
+  mutate(month = factor(month.abb[month], levels = c("Nov", "Dec", "Jan"))) |>
+  left_join(habitat, by = "site") |>
+  summarise(temp = mean(temp), .by = c(year, month, habitat)) |>
+  ggplot(aes(year, temp, color = habitat)) +
+  geom_line() +
+  facet_wrap(~month, ncol = 1) +
+  labs(x = "Year", y = "Mean temperature (°C)", color = "Habitat")
+```
+
+## Save
+We only keep the months that could matter for the January and September counts (August–March), wide by month (`temp_1` = January, ..., `temp_12` = December) and rounded, to keep the file small.
+
+```{r save}
+temp_long |>
+  filter(month %in% c(8:12, 1:3)) |>
+  mutate(temp = round(temp, 2)) |>
+  pivot_wider(names_from = month, values_from = temp, names_prefix = "temp_") |>
+  write_csv(paste0(home, "/data/clean/sector_temperature.csv"))
+```

@@ -19,8 +19,6 @@ The raw count data from the [Swedish Bird Survey](https://www.fageltaxering.lu.s
 
 `R/main-analysis`: code to fit models and produce figures, run in order: workflow figure (`00`), choice of observation model (`01`), spatiotemporal models (`02`), indices of abundance (`03`), state-space Gompertz models (`04`), index figures (`05`) and maps (`06`)
 
-`R/explainers`: an explanation of the state-space Gompertz model with simulated data (not part of the analysis)
-
 `R/functions`: helper functions for plotting maps
 
 `data`: cleaned count and temperature data, and the shapefile of survey sectors

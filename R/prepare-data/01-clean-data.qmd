@@ -1,0 +1,148 @@
+---
+title: "Clean cormorant count data"
+author: "Max Lindmark"
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+format:
+  html:
+    embed-resources: true
+    fig-width: 8
+knitr:
+  opts_chunk:
+    fig.align: center
+editor: source
+execute:
+  echo: true
+  eval: true
+  cache: false
+---
+
+## Intro
+Collate the cormorant counts (1966-2023 and 2024-2025), clean them, and join coordinates and county from the sector shapefile. Also save all sectors in the shapefile, from which we define the prediction domain in `03-make-index.qmd`.
+
+```{r lib}
+#| message: false
+#| warning: false
+
+library(tidyverse)
+library(tidylog)
+library(sf)
+
+library(ggsidekick)
+theme_set(theme_sleek()) # devtools::install_github("seananderson/ggsidekick") # not on CRAN
+
+# Set path
+home <- here::here()
+```
+
+## Read data
+
+```{r read data}
+#| message: false
+
+d1 <- read_csv(paste0(home, "/data/raw/data_LUND.csv"))
+
+d2 <- read_delim(paste0(home, "/data/raw/Storskarv_24-25.csv"), delim = ";")
+
+d <- bind_rows(
+  d1 |> dplyr::select(site, arthela, yr, period, metod, antal, ice),
+  d2 |> dplyr::select(site, arthela, yr, period, metod, antal, ice)
+)
+```
+
+## Clean data
+`arthela` is "000" for zero-rows and "Storskarv" for rows with counts. Some sector-year-months have more than one row, e.g., both a zero row and a count row, or counts from more than one method (land and aerial). We keep the largest count, and the method of that row.
+
+```{r clean}
+d <- d |>
+  mutate(
+    metod = case_when(
+      metod %in% c("L", "land") ~ "L",
+      metod %in% c("B", "båt", "Båt") ~ "B",
+      TRUE ~ metod
+    ),
+    month = ifelse(period == "Januari", "January", "September")
+  ) |>
+  rename(year = yr, method = metod) |>
+  arrange(desc(antal)) |>
+  summarise(
+    method = first(method),
+    ice = first(ice),
+    count = max(antal),
+    .by = c(site, year, month)
+  )
+
+d |> count(method)
+d |> count(month)
+```
+
+## Add coordinates and county from the sector shapefile
+We use the county in the shapefile, not a spatial join with county polygons, because the centroid of many coastal sectors is in the sea. X and Y are in SWEREF99 TM (km).
+
+The northern counties (Norrbotten, Västerbotten, Jämtland, Västernorrland) have almost no data and are merged into one region.
+
+```{r sectors}
+#| message: false
+
+sectors <- st_read(paste0(home, "/data/shapefiles/sektorer_kust_inland/sektorer_kust_inland.shp")) |>
+  st_centroid()
+
+xy <- st_coordinates(sectors)
+lonlat <- st_coordinates(st_transform(sectors, crs = 4326))
+
+sectors <- sectors |>
+  st_drop_geometry() |>
+  mutate(
+    X = xy[, 1] / 1000,
+    Y = xy[, 2] / 1000,
+    lon = lonlat[, 1],
+    lat = lonlat[, 2],
+    county = LAN_NAMN,
+    region = ifelse(LAN %in% c("BD", "AC", "Z", "Y"), "Northern Sweden", LAN_NAMN),
+    habitat = ifelse(inland_kus == "kust", "coastal", "inland")
+  ) |>
+  dplyr::select(site, X, Y, lon, lat, county, region, habitat, area)
+
+d <- d |>
+  left_join(sectors, by = "site")
+
+# 26 rows are from sectors not in the shapefile (mostly new sectors in 2024-2025, nearly all zeros). Drop them
+d |> filter(is.na(X))
+
+d <- d |> drop_na(X)
+```
+
+## Plot data
+
+```{r plot}
+d |>
+  summarise(n = n(), .by = c(year, month)) |>
+  ggplot(aes(year, n, color = month)) +
+  geom_line() +
+  labs(x = "Year", y = "Number of sectors surveyed", color = "Month")
+
+d |>
+  summarise(n = n(), .by = c(X, Y, month)) |>
+  ggplot(aes(X, Y, color = n)) +
+  geom_point(size = 0.3) +
+  scale_color_viridis_c(trans = "log10") +
+  facet_wrap(~month) +
+  coord_fixed() +
+  labs(x = "Easting (km)", y = "Northing (km)", color = "Years\nsurveyed")
+
+d |>
+  filter(count > 0) |>
+  ggplot(aes(count)) +
+  geom_histogram() +
+  scale_x_log10() +
+  facet_wrap(~month, ncol = 1) +
+  labs(x = "Count (non-zero only)", y = "Frequency")
+```
+
+## Save
+
+```{r save}
+write_csv(d, paste0(home, "/data/clean/counts.csv"))
+
+# All sectors, for predicting the index
+write_csv(sectors, paste0(home, "/data/clean/sectors.csv"))
+```

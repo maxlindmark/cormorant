@@ -66,6 +66,7 @@ src/*.dll
 R/plot-stockholm-sectors.R
 R/test-mixture.R
 R/test-temperature-02-explore.R
+R/explainers/
 figures/supp/stockholm_sectors.pdf
 
 # Files above GitHub's 100 MB limit (recreated by the scripts or downloaded from SMHI)
